@@ -170,9 +170,19 @@ func (s *Source) GetTable(ctx context.Context, req source.TableRequest) (source.
 	}
 
 	incremental := ""
-	if plan.hasLastUpdate {
+	switch {
+	case plan.derivedView:
+		// 🔴 A DERIVED VIEW IS READ IN FULL, EVEN THOUGH IT DECLARES lastUpdate.
+		// `ucetni-denik` declares the property but does not populate it on every row: measured
+		// on a live company, 31,733 rows total but only 31,520 match
+		// `lastUpdate gte '2000-01-01'` — 213 rows carry no value at all. A windowed read drops
+		// those rows on EVERY run, for ever, and still reports success. Merging on the surrogate
+		// key makes the full re-read free in correctness terms; it costs only requests.
+		config.Debug("[ABRA] evidence %s is a derived view keyed on %s: reading in full, "+
+			"ignoring %s (it is not populated on every row)", evidence, plan.primaryKey, lastUpdateField)
+	case plan.hasLastUpdate:
 		incremental = lastUpdateField
-	} else {
+	default:
 		config.Debug("[ABRA] evidence %s has no %s column: every run will re-read it in full",
 			evidence, lastUpdateField)
 	}
@@ -210,7 +220,11 @@ func (s *Source) read(ctx context.Context, plan *tablePlan, opts source.ReadOpti
 }
 
 func buildFilter(plan *tablePlan, opts source.ReadOptions) string {
-	if !plan.hasLastUpdate || opts.IntervalStart == nil {
+	// ⚠️ derivedView is checked HERE TOO, not only where TableIncrementalKey is chosen. Clearing
+	// the incremental key alone does not stop a caller-supplied --interval-start from reaching
+	// this function, and a derived view still has hasLastUpdate=true — so without this the
+	// window would silently come back at read time and drop the unpopulated rows anyway.
+	if plan.derivedView || !plan.hasLastUpdate || opts.IntervalStart == nil {
 		return ""
 	}
 	return fmt.Sprintf("%s gte '%s'", lastUpdateField, opts.IntervalStart.Format(flexiTimeLayout))
@@ -245,7 +259,7 @@ func (s *Source) readPaged(ctx context.Context, plan *tablePlan, opts source.Rea
 			SetQueryParam("limit", strconv.Itoa(pageSize)).
 			SetQueryParam("start", strconv.Itoa(start)).
 			SetQueryParam("detail", "full").
-			SetQueryParam("order", "id@A")
+			SetQueryParam("order", plan.primaryKey+"@A")
 		if page == 0 {
 			req = req.SetQueryParam("add-row-count", "true")
 		}
