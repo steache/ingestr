@@ -16,6 +16,7 @@ URI parameters:
 - `environment`: Optional. `production` (default) or `sandbox`. These are **different hostnames**, not a path.
 - `version`: Optional. The `Braintree-Version` header, `YYYY-MM-DD`, default `2026-10-07`. It pins schema behaviour to a date; change it deliberately.
 - `rate_limit`: Optional. Requests per second, default `5`.
+- `concurrency`: Optional. How many 30-day windows are read at once, `1`–`16`, default `6`. A page takes about two seconds regardless of size, so throughput comes from overlapping windows.
 
 ## Example usage
 
@@ -43,7 +44,7 @@ ingestr ingest \
 
 ### Page size
 
-Braintree allows at most 50 rows per page and answers a page in about 2–3 seconds, so a large backfill runs at roughly 20 rows per second.
+Braintree allows at most 50 rows per page and answers a page in about two seconds. Windows are read concurrently (`concurrency`, default 6) so a backfill is not bound by that latency; the rate limiter is shared across windows.
 
 ### Empty windows
 
@@ -54,5 +55,8 @@ A window that returns no rows creates no table (`no inferred columns; skipping i
 No customer or cardholder identity fields are requested: rows carry the customer id, card brand, last four digits and expiry only. Nested objects (amounts, processor responses, status history) are emitted as JSON.
 
 ### Errors
+
+HTTP 429/5xx and Braintree's `RESOURCE_LIMIT` / `SERVICE_AVAILABILITY` answers are retried with exponential backoff (up to six attempts).
+
 
 Braintree answers most failures as HTTP 200 with an `errors` array; the source surfaces the error class, for example `AUTHENTICATION: Authentication credentials are invalid.` for a wrong key pair or a key used against the wrong environment.

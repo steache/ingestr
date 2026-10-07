@@ -40,6 +40,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
@@ -60,8 +61,8 @@ const (
 
 	// pageSize is the Relay `first` argument and 50 is the API MAXIMUM: 100
 	// answers "VALIDATION: You may not request more than 50 per request"
-	// (verified live 2026-10-07). A page takes ~2.5 s, so a full backfill runs
-	// at ~20 rows/s; raise throughput by parallelising windows, not pages.
+	// (verified live 2026-10-07). A page takes ~2 s, so throughput comes from
+	// reading windows concurrently (see defaultConcurrency), not from pages.
 	pageSize = 50
 
 	// maxPages bounds each cursor walk: Relay paging has no total count, so this
@@ -79,6 +80,20 @@ const (
 	rateLimitBurst   = 3
 
 	httpTimeout = 60 * time.Second
+
+	// defaultConcurrency is how many 30-day windows are read at once. A page
+	// takes ~2 s regardless of size, so throughput comes from overlapping
+	// windows, not from bigger pages (50 is the API maximum). Bounded so the
+	// shared rate limiter, not Braintree, is what paces a backfill.
+	defaultConcurrency = 6
+	maxConcurrency     = 16
+
+	// Transient answers (HTTP 429/5xx, or 200 + errorClass RESOURCE_LIMIT /
+	// SERVICE_AVAILABILITY) are retried with backoff rather than failing the
+	// whole table.
+	maxAttempts = 6
+	backoffBase = 2 * time.Second
+	backoffCeil = 30 * time.Second
 
 	// historyFloor is used when no --interval-start is given. A search needs
 	// SOME lower bound to be chunked, and a floor before the merchant existed
@@ -222,6 +237,7 @@ type braintreeConfig struct {
 	environment string
 	version     string
 	rateLimit   float64
+	concurrency int
 	// testEndpoint overrides the environment-derived URL; tests only.
 	testEndpoint string
 }
@@ -285,6 +301,15 @@ func parseURI(uri string) (braintreeConfig, error) {
 		}
 		cfg.rateLimit = rl
 	}
+
+	cfg.concurrency = defaultConcurrency
+	if v := q.Get("concurrency"); v != "" {
+		var c int
+		if _, err := fmt.Sscanf(v, "%d", &c); err != nil || c < 1 || c > maxConcurrency {
+			return cfg, fmt.Errorf("concurrency must be between 1 and %d, got %q", maxConcurrency, v)
+		}
+		cfg.concurrency = c
+	}
 	return cfg, nil
 }
 
@@ -297,6 +322,7 @@ func (s *Source) Connect(ctx context.Context, uri string) error {
 	s.client = httpclient.New(
 		httpclient.WithTimeout(httpTimeout),
 		httpclient.WithRateLimiter(cfg.rateLimit, rateLimitBurst),
+		httpclient.WithRetry(maxAttempts-1, backoffBase, backoffCeil),
 		httpclient.WithAuth(httpclient.NewBasicAuth(cfg.publicKey, cfg.privateKey)),
 		httpclient.WithDebug(config.DebugMode),
 		httpclient.WithHeader("Braintree-Version", cfg.version),
@@ -379,18 +405,59 @@ func (s *Source) readTable(ctx context.Context, table string, opts source.ReadOp
 	if !end.After(start) {
 		return fmt.Errorf("braintree %s: interval end %s is not after start %s", table, end.Format(time.RFC3339), start.Format(time.RFC3339))
 	}
-	for _, w := range windows(start, end) {
-		// SearchTimestampInput: lower bound inclusive, upper bound exclusive
-		// plus one minute on Braintree's side — adjacent windows overlap by at
-		// most a minute, and merge dedups on id.
-		input := map[string]interface{}{
-			"createdAt": map[string]interface{}{
-				"greaterThanOrEqualTo": w[0].UTC().Format(time.RFC3339),
-				"lessThanOrEqualTo":    w[1].UTC().Format(time.RFC3339),
-			},
+	return s.readWindowsConcurrently(ctx, table, tc, windows(start, end), opts, results)
+}
+
+// readWindowsConcurrently walks each window's cursor in its own goroutine,
+// at most cfg.concurrency at a time. Windows are independent searches, the
+// shared limiter paces the requests, and merge dedups on id — so the order
+// in which batches reach the destination does not matter. The first error
+// cancels the rest.
+func (s *Source) readWindowsConcurrently(ctx context.Context, table string, tc tableConfig, ws [][2]time.Time, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	workers := s.cfg.concurrency
+	if workers < 1 {
+		workers = 1
+	}
+	sem := make(chan struct{}, workers)
+	errs := make(chan error, len(ws))
+	var wg sync.WaitGroup
+	for _, w := range ws {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			// SearchTimestampInput: lower bound inclusive, upper bound exclusive
+			// plus one minute on Braintree's side — adjacent windows overlap by at
+			// most a minute, and merge dedups on id.
+			input := map[string]interface{}{
+				"createdAt": map[string]interface{}{
+					"greaterThanOrEqualTo": w[0].UTC().Format(time.RFC3339),
+					"lessThanOrEqualTo":    w[1].UTC().Format(time.RFC3339),
+				},
+			}
+			config.Debug("[BRAINTREE] %s window %s .. %s", table, w[0].UTC().Format(time.RFC3339), w[1].UTC().Format(time.RFC3339))
+			if err := s.readConnection(ctx, table, tc, input, opts, results); err != nil {
+				errs <- err
+				cancel()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil && ctx.Err() == nil {
+			return err
 		}
-		config.Debug("[BRAINTREE] %s window %s .. %s", table, w[0].UTC().Format(time.RFC3339), w[1].UTC().Format(time.RFC3339))
-		if err := s.readConnection(ctx, table, tc, input, opts, results); err != nil {
+		if err != nil {
 			return err
 		}
 	}
@@ -436,34 +503,68 @@ type gqlResponse struct {
 // decoder.UseNumber keeps amounts exact: Amount is a decimal string in the
 // schema, but any numeric field would otherwise be rounded through float64.
 func (s *Source) post(ctx context.Context, query string, variables map[string]interface{}) (map[string]interface{}, error) {
+	var last error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		data, err, transient := s.postOnce(ctx, query, variables)
+		if err == nil {
+			return data, nil
+		}
+		last = err
+		if !transient || attempt == maxAttempts {
+			return nil, err
+		}
+		wait := backoffBase << (attempt - 1)
+		if wait > backoffCeil {
+			wait = backoffCeil
+		}
+		config.Debug("[BRAINTREE] transient error (attempt %d/%d), retrying in %s: %v", attempt, maxAttempts, wait, err)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, last
+}
+
+// transientClasses are Braintree's own "try again later" answers. They come
+// back as HTTP 200, so the HTTP client's 429/5xx retry never sees them.
+var transientClasses = map[string]bool{"RESOURCE_LIMIT": true, "SERVICE_AVAILABILITY": true}
+
+func (s *Source) postOnce(ctx context.Context, query string, variables map[string]interface{}) (map[string]interface{}, error, bool) {
 	resp, err := s.client.R(ctx).SetBody(gqlRequest{Query: query, Variables: variables}).Post(s.cfg.endpoint())
 	if err != nil {
-		return nil, fmt.Errorf("braintree request failed: %w", err)
+		return nil, fmt.Errorf("braintree request failed: %w", err), true
 	}
 	if !resp.IsSuccess() {
-		return nil, fmt.Errorf("braintree returned status %d", resp.StatusCode())
+		code := resp.StatusCode()
+		return nil, fmt.Errorf("braintree returned status %d", code), code == 429 || code >= 500
 	}
 	dec := json.NewDecoder(strings.NewReader(string(resp.Body())))
 	dec.UseNumber()
 	var out gqlResponse
 	if err := dec.Decode(&out); err != nil {
-		return nil, fmt.Errorf("failed to parse braintree response: %w", err)
+		return nil, fmt.Errorf("failed to parse braintree response: %w", err), false
 	}
 	if len(out.Errors) > 0 {
 		parts := make([]string, 0, len(out.Errors))
+		transient := false
 		for _, e := range out.Errors {
 			p := e.Message
 			if e.Extensions.ErrorClass != "" {
 				p = e.Extensions.ErrorClass + ": " + p
 			}
+			if transientClasses[e.Extensions.ErrorClass] {
+				transient = true
+			}
 			parts = append(parts, p)
 		}
-		return nil, fmt.Errorf("braintree returned an error — %s", strings.Join(parts, "; "))
+		return nil, fmt.Errorf("braintree returned an error — %s", strings.Join(parts, "; ")), transient
 	}
 	if out.Data == nil {
-		return nil, fmt.Errorf("braintree returned no data")
+		return nil, fmt.Errorf("braintree returned no data"), false
 	}
-	return out.Data, nil
+	return out.Data, nil, false
 }
 
 // readConnection walks a Relay connection with `first`/`after` until

@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +56,8 @@ func TestParseURI(t *testing.T) {
 		{"bad version", "braintree://?public_key=p&private_key=s&version=2026-1-1"},
 		{"zero rate_limit", "braintree://?public_key=p&private_key=s&rate_limit=0"},
 		{"non-numeric rate_limit", "braintree://?public_key=p&private_key=s&rate_limit=fast"},
+		{"zero concurrency", "braintree://?public_key=p&private_key=s&concurrency=0"},
+		{"too much concurrency", "braintree://?public_key=p&private_key=s&concurrency=99"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := parseURI(tc.uri); err == nil {
@@ -115,14 +119,18 @@ func TestSelectionSetsRequestNoPII(t *testing.T) {
 // fakeBraintree answers the fixed queries with two pages for a windowed table,
 // records every request, and rejects a bad Authorization header the way the real
 // API does (200 + errors, errorClass AUTHENTICATION).
+var fakeMu sync.Mutex
+
 func fakeBraintree(t *testing.T, requests *[]gqlRequest, headers *[]http.Header) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		var req gqlRequest
 		_ = json.Unmarshal(b, &req)
+		fakeMu.Lock()
 		*requests = append(*requests, req)
 		*headers = append(*headers, r.Header.Clone())
+		fakeMu.Unlock()
 		if r.Header.Get("Authorization") != "Basic cHViOnByaXY=" {
 			_, _ = io.WriteString(w, `{"errors":[{"message":"Authentication credentials are invalid.","extensions":{"errorClass":"AUTHENTICATION"}}]}`)
 			return
@@ -185,6 +193,8 @@ func TestReadWindowedTablePagesAndSendsHeaders(t *testing.T) {
 	if rows := drain(t, ch); rows != 2 {
 		t.Errorf("rows = %d, want 2 (two pages)", rows)
 	}
+	fakeMu.Lock()
+	defer fakeMu.Unlock()
 	if len(requests) != 2 {
 		t.Fatalf("requests = %d, want 2", len(requests))
 	}
@@ -215,9 +225,11 @@ func TestSnapshotTablesAndAuthFailure(t *testing.T) {
 		t.Errorf("merchant_accounts rows = %d, want 1", rows)
 	}
 	// The snapshot query has no variables at all.
+	fakeMu.Lock()
 	if len(requests[len(requests)-1].Variables) != 0 {
 		t.Errorf("merchant_accounts must send no variables, got %v", requests[len(requests)-1].Variables)
 	}
+	fakeMu.Unlock()
 	ch, _ = s.read(context.Background(), "disputes", source.ReadOptions{})
 	if rows := drain(t, ch); rows != 1 {
 		t.Errorf("disputes rows = %d, want 1", rows)
@@ -226,9 +238,11 @@ func TestSnapshotTablesAndAuthFailure(t *testing.T) {
 	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	ch, _ = s.read(context.Background(), "disputes", source.ReadOptions{IntervalStart: &start})
 	drain(t, ch)
+	fakeMu.Lock()
 	if in, ok := requests[len(requests)-1].Variables["input"].(map[string]interface{}); !ok || len(in) != 0 {
 		t.Errorf("disputes must be searched without a window, got input %v", requests[len(requests)-1].Variables["input"])
 	}
+	fakeMu.Unlock()
 
 	// Wrong key: Braintree answers 200 + AUTHENTICATION error, which must surface.
 	bad := NewBraintreeSource()
@@ -251,4 +265,76 @@ func TestSnapshotTablesAndAuthFailure(t *testing.T) {
 func cfgWithEndpoint(c braintreeConfig, endpoint string) braintreeConfig {
 	c.testEndpoint = endpoint
 	return c
+}
+
+// Windows are read concurrently: a 90-day interval is three 30-day windows,
+// each its own search, all fetched, every row delivered once.
+func TestWindowsAreReadConcurrently(t *testing.T) {
+	var mu sync.Mutex
+	var starts []string
+	inflight, peak := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var req gqlRequest
+		_ = json.Unmarshal(b, &req)
+		mu.Lock()
+		inflight++
+		if inflight > peak {
+			peak = inflight
+		}
+		s := req.Variables["input"].(map[string]interface{})["createdAt"].(map[string]interface{})["greaterThanOrEqualTo"].(string)
+		starts = append(starts, s)
+		mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		inflight--
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"data":{"search":{"transactions":{"pageInfo":{"hasNextPage":false,"endCursor":""},"edges":[{"node":{"id":"`+s+`"}}]}}}}`)
+	}))
+	defer srv.Close()
+
+	s := NewBraintreeSource()
+	_ = s.Connect(context.Background(), "braintree://?public_key=pub&private_key=priv&concurrency=3")
+	s.cfg = cfgWithEndpoint(s.cfg, srv.URL)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(90 * 24 * time.Hour)
+	ch, _ := s.read(context.Background(), "transactions", source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+	if rows := drain(t, ch); rows != 3 {
+		t.Errorf("rows = %d, want 3 (one per window)", rows)
+	}
+	if len(starts) != 3 || peak < 2 {
+		t.Errorf("windows fetched = %d, peak in flight = %d; want 3 windows with overlap", len(starts), peak)
+	}
+}
+
+// A RESOURCE_LIMIT answer is retried, not fatal; a VALIDATION answer is not retried.
+func TestTransientErrorsAreRetried(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			_, _ = io.WriteString(w, `{"errors":[{"message":"slow down","extensions":{"errorClass":"RESOURCE_LIMIT"}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"viewer":{"merchant":{"id":"m1","merchantAccounts":{"edges":[]}}}}}`)
+	}))
+	defer srv.Close()
+	s := NewBraintreeSource()
+	_ = s.Connect(context.Background(), "braintree://?public_key=pub&private_key=priv")
+	s.cfg = cfgWithEndpoint(s.cfg, srv.URL)
+	data, err := s.post(context.Background(), queryMerchantAccounts, nil)
+	if err != nil || data == nil || atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("expected one retry then success, got err=%v calls=%d", err, calls)
+	}
+
+	atomic.StoreInt32(&calls, 0)
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		_, _ = io.WriteString(w, `{"errors":[{"message":"bad","extensions":{"errorClass":"VALIDATION"}}]}`)
+	}))
+	defer srv2.Close()
+	s.cfg = cfgWithEndpoint(s.cfg, srv2.URL)
+	if _, err := s.post(context.Background(), queryMerchantAccounts, nil); err == nil || atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("VALIDATION must fail once without retry, got err=%v calls=%d", err, calls)
+	}
 }
