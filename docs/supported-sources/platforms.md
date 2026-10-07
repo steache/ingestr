@@ -11,6 +11,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Apple Ads](/supported-sources/appleads.md)
 - [Applovin](/supported-sources/applovin.md)
 - [Applovin Max](/supported-sources/applovin_max.md)
+- [Braintree](/supported-sources/braintree.md)
 - [Braze](/supported-sources/braze.md)
 - [Brevo](/supported-sources/brevo.md)
 - [Facebook Ads](/supported-sources/facebook-ads.md)
