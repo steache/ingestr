@@ -25,6 +25,20 @@ import (
 const (
 	baseURL = "https://api.hubapi.com/"
 
+	// portalIDColumn holds the HubSpot portal (hub) id, stamped onto every row
+	// when `portal_id` is supplied in the source URI, and prepended to the
+	// table's primary key.
+	//
+	// WHY THIS EXISTS: hs_object_id is scoped to a PORTAL, not global. Two
+	// portals genuinely reuse the same id for different records — verified on
+	// two live portals, where one contact id named a different person in each. Loading several portals into one table keyed on
+	// hs_object_id alone therefore silently destroys data: on a merge/replacing
+	// destination whichever portal loads last wins, row counts stay plausible,
+	// and nothing errors. The legacy 4-7 digit id space is where this bites
+	// hardest; ids minted more recently are 10-12 digits and collide less often,
+	// but "less often" is not a guarantee to build a key on.
+	portalIDColumn = "_portal_id"
+
 	// HubSpot CRM endpoints allow ~10 req/s per auth token on free/trial tiers.
 	crmRateLimit      = 9.0
 	crmRateLimitBurst = 5
@@ -92,6 +106,9 @@ type Hubspotsource struct {
 	crmAdaptive    *adaptiveLimiter
 	searchAdaptive *adaptiveLimiter
 	apiKey         string
+	// portalID is optional. Empty means the behaviour is exactly as before:
+	// no extra column, primary keys untouched.
+	portalID string
 }
 
 func NewHubSpotSource() *Hubspotsource {
@@ -103,12 +120,13 @@ func (s *Hubspotsource) Schemes() []string {
 }
 
 func (s *Hubspotsource) Connect(ctx context.Context, uri string) error {
-	apiKey, err := parseHubspotURI(uri)
+	apiKey, portalID, err := parseHubspotURI(uri)
 	if err != nil {
 		return err
 	}
 
 	s.apiKey = apiKey
+	s.portalID = portalID
 
 	crmLimiter := httpclient.NewRateLimiter(crmRateLimit, crmRateLimitBurst)
 	s.crmAdaptive = newAdaptiveLimiter(crmLimiter, crmMinRate, crmRateLimit)
@@ -166,35 +184,64 @@ func attachAdaptiveHooks(client *httpclient.Client, adaptive *adaptiveLimiter) {
 	})
 }
 
-func parseHubspotURI(uri string) (string, error) {
+// parseHubspotURI returns the auth token and the optional portal id.
+func parseHubspotURI(uri string) (string, string, error) {
 	if !strings.HasPrefix(uri, "hubspot://") {
-		return "", fmt.Errorf("invalid hubspot URI: must start with hubspot://")
+		return "", "", fmt.Errorf("invalid hubspot URI: must start with hubspot://")
 	}
 
 	rest := strings.TrimPrefix(uri, "hubspot://")
 	if rest == "" || rest == "?" {
-		return "", fmt.Errorf("api_key or service_key is required in hubspot URI")
+		return "", "", fmt.Errorf("api_key or service_key is required in hubspot URI")
 	}
 
 	rest = strings.TrimPrefix(rest, "?")
 
 	values, err := url.ParseQuery(rest)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse hubspot URI query: %w", err)
+		return "", "", fmt.Errorf("failed to parse hubspot URI query: %w", err)
 	}
 
 	apiKey := values.Get("api_key")
 	serviceKey := values.Get("service_key")
 
+	// Validated rather than passed through: a typo'd portal id cannot be
+	// noticed downstream — it just silently partitions one portal's rows into
+	// two key spaces, which is the same class of quiet corruption the column
+	// exists to prevent. Portal ids are numeric.
+	portalID := strings.TrimSpace(values.Get("portal_id"))
+	if portalID != "" {
+		if _, err := strconv.ParseUint(portalID, 10, 64); err != nil {
+			return "", "", fmt.Errorf("invalid portal_id %q in hubspot URI: must be a positive integer", portalID)
+		}
+	}
+
 	switch {
 	case apiKey != "" && serviceKey != "" && apiKey != serviceKey:
-		return "", fmt.Errorf("provide either api_key or service_key in hubspot URI, not both")
+		return "", "", fmt.Errorf("provide either api_key or service_key in hubspot URI, not both")
 	case apiKey != "":
-		return apiKey, nil
+		return apiKey, portalID, nil
 	case serviceKey != "":
-		return serviceKey, nil
+		return serviceKey, portalID, nil
 	default:
-		return "", fmt.Errorf("api_key or service_key is required in hubspot URI")
+		return "", "", fmt.Errorf("api_key or service_key is required in hubspot URI")
+	}
+}
+
+// stampPortalID writes the portal discriminator onto every row just before the
+// Arrow conversion.
+//
+// Done HERE, at the single choke point every read path funnels through, rather
+// than inside flattenCRMResult: pipelines, pipeline stages and property-history
+// rows are built directly and never touch that helper, so stamping there would
+// have covered CRM objects only and left those three tables unkeyed — the exact
+// partial fix that looks complete.
+func (s *Hubspotsource) stampPortalID(rows []map[string]interface{}) {
+	if s.portalID == "" {
+		return
+	}
+	for _, row := range rows {
+		row[portalIDColumn] = s.portalID
 	}
 }
 
@@ -552,6 +599,17 @@ func (s *Hubspotsource) GetTable(ctx context.Context, req source.TableRequest) (
 		incrementalKey = "timestamp"
 	}
 
+	// First, not appended: on a ClickHouse destination the primary key becomes
+	// the ORDER BY, so a leading discriminator also clusters each portal's rows.
+	//
+	// Builds a new slice rather than appending into cfg.PrimaryKey, which is
+	// shared with the package-level `tables` map. Today every PrimaryKey literal
+	// has len == cap, so an in-place append would reallocate anyway and cannot
+	// actually corrupt the map — this is defensive, not load-bearing.
+	if s.portalID != "" {
+		primaryKeys = append([]string{portalIDColumn}, primaryKeys...)
+	}
+
 	return &source.DynamicSourceTable{
 		TableName:           tableName,
 		TablePrimaryKeys:    primaryKeys,
@@ -734,6 +792,7 @@ func (s *Hubspotsource) readPipelines(ctx context.Context, opts source.ReadOptio
 		return nil
 	}
 
+	s.stampPortalID(rows)
 	return emitRows(rows, opts, results)
 }
 
@@ -805,6 +864,7 @@ func (s *Hubspotsource) readPipelineStages(ctx context.Context, opts source.Read
 		return nil
 	}
 
+	s.stampPortalID(rows)
 	return emitRows(rows, opts, results)
 }
 
@@ -881,6 +941,7 @@ func (s *Hubspotsource) readCampaignMetrics(ctx context.Context, opts source.Rea
 		cursor = listResp.Paging.Next.After
 	}
 
+	s.stampPortalID(rows)
 	return emitRows(rows, opts, results)
 }
 
@@ -983,6 +1044,7 @@ func (s *Hubspotsource) paginatedFetch(ctx context.Context, endpoint string, pro
 				if len(items) == 0 {
 					return nil
 				}
+				s.stampPortalID(items)
 				record, err := arrowconv.ItemsToArrowRecordWithSchema(items, nil, opts.ExcludeColumns)
 				if err != nil {
 					return fmt.Errorf("failed to build arrow record: %w", err)
@@ -1381,6 +1443,7 @@ func (s *Hubspotsource) searchCRMObjects(ctx context.Context, cfg tableConfig, p
 					if len(items) == 0 {
 						return nil
 					}
+					s.stampPortalID(items)
 					record, err := arrowconv.ItemsToArrowRecordWithSchema(items, nil, opts.ExcludeColumns)
 					if err != nil {
 						return fmt.Errorf("failed to build arrow record: %w", err)
@@ -1566,6 +1629,7 @@ func (s *Hubspotsource) sweepArchivedCRMObjects(ctx context.Context, cfg tableCo
 						if len(items) == 0 {
 							return nil
 						}
+						s.stampPortalID(items)
 						record, err := arrowconv.ItemsToArrowRecordWithSchema(items, nil, opts.ExcludeColumns)
 						if err != nil {
 							return fmt.Errorf("failed to build arrow record: %w", err)
@@ -1883,6 +1947,7 @@ func (s *Hubspotsource) batchReadHistory(ctx context.Context, objectType string,
 				if len(items) == 0 {
 					return nil
 				}
+				s.stampPortalID(items)
 				record, err := arrowconv.ItemsToArrowRecordWithSchema(items, nil, opts.ExcludeColumns)
 				if err != nil {
 					return fmt.Errorf("failed to build arrow record: %w", err)
