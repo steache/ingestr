@@ -107,15 +107,38 @@ func TestParseHistoryTableName(t *testing.T) {
 
 func TestParseHubspotURI(t *testing.T) {
 	cases := []struct {
-		name    string
-		input   string
-		want    string
-		wantErr bool
+		name       string
+		input      string
+		want       string
+		wantPortal string
+		wantErr    bool
 	}{
 		{
 			name:  "api_key",
 			input: "hubspot://?api_key=pat_test_12345",
 			want:  "pat_test_12345",
+		},
+		{
+			name:       "portal_id",
+			input:      "hubspot://?api_key=tok&portal_id=1234567",
+			want:       "tok",
+			wantPortal: "1234567",
+		},
+		{
+			name:       "portal_id with service_key",
+			input:      "hubspot://?service_key=sk&portal_id=7654321",
+			want:       "sk",
+			wantPortal: "7654321",
+		},
+		{
+			name:    "portal_id non-numeric is rejected",
+			input:   "hubspot://?api_key=tok&portal_id=notanumber",
+			wantErr: true,
+		},
+		{
+			name:    "portal_id negative is rejected",
+			input:   "hubspot://?api_key=tok&portal_id=-1",
+			wantErr: true,
 		},
 		{
 			name:  "service_key",
@@ -151,7 +174,7 @@ func TestParseHubspotURI(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseHubspotURI(tc.input)
+			got, gotPortal, err := parseHubspotURI(tc.input)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil (value %q)", got)
@@ -164,8 +187,103 @@ func TestParseHubspotURI(t *testing.T) {
 			if got != tc.want {
 				t.Errorf("got %q, want %q", got, tc.want)
 			}
+			if gotPortal != tc.wantPortal {
+				t.Errorf("portal id: got %q, want %q", gotPortal, tc.wantPortal)
+			}
 		})
 	}
+}
+
+// hs_object_id is scoped to a PORTAL, not global: two portals genuinely reuse
+// the same id for different records (verified on two live portals: one contact id named
+// a different person in each). Without the portal id in
+// the key, loading several portals into one table silently keeps whichever
+// loaded last. These tests pin the two halves of the fix.
+func TestStampPortalID(t *testing.T) {
+	t.Run("stamps every row when set", func(t *testing.T) {
+		s := &Hubspotsource{portalID: "1234567"}
+		rows := []map[string]interface{}{
+			{"hs_object_id": "60101"},
+			{"hs_object_id": "60102"},
+		}
+		s.stampPortalID(rows)
+		for i, row := range rows {
+			if row[portalIDColumn] != "1234567" {
+				t.Errorf("row %d: got %v, want 1234567", i, row[portalIDColumn])
+			}
+		}
+	})
+
+	t.Run("no-op when unset so existing pipelines are unchanged", func(t *testing.T) {
+		s := &Hubspotsource{}
+		rows := []map[string]interface{}{{"hs_object_id": "60101"}}
+		s.stampPortalID(rows)
+		if _, present := rows[0][portalIDColumn]; present {
+			t.Errorf("expected no %s column when portalID is empty", portalIDColumn)
+		}
+	})
+}
+
+func TestGetTablePrimaryKeyIncludesPortalID(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("portal id is prepended", func(t *testing.T) {
+		s := &Hubspotsource{portalID: "1234567"}
+		tbl, err := s.GetTable(ctx, source.TableRequest{Name: "contacts"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got := tbl.PrimaryKeys()
+		want := []string{portalIDColumn, "hs_object_id"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("unset leaves the key alone", func(t *testing.T) {
+		s := &Hubspotsource{}
+		tbl, err := s.GetTable(ctx, source.TableRequest{Name: "contacts"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := tbl.PrimaryKeys(), []string{"hs_object_id"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	// Idempotency across calls. NOTE: this cannot currently fail — every
+	// PrimaryKey literal in `tables` has len == cap, so even an in-place append
+	// reallocates instead of writing into the shared backing array (verified by
+	// mutating the code and watching this stay green). Kept as a cheap guard in
+	// case a tableConfig ever gains a larger-capacity PrimaryKey; do not read it
+	// as proof that aliasing is being prevented.
+	t.Run("repeated calls do not accumulate", func(t *testing.T) {
+		s := &Hubspotsource{portalID: "1234567"}
+		for i := range 3 {
+			tbl, err := s.GetTable(ctx, source.TableRequest{Name: "contacts"})
+			if err != nil {
+				t.Fatalf("call %d: unexpected error: %v", i, err)
+			}
+			if got, want := tbl.PrimaryKeys(), []string{portalIDColumn, "hs_object_id"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("call %d: got %v, want %v", i, got, want)
+			}
+		}
+	})
+
+	// The history override replaces primaryKeys wholesale, so it needs its own
+	// assertion that the portal id still lands in front.
+	t.Run("history tables keep the portal id first", func(t *testing.T) {
+		s := &Hubspotsource{portalID: "1234567"}
+		tbl, err := s.GetTable(ctx, source.TableRequest{Name: "property_history:contacts:email"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got := tbl.PrimaryKeys()
+		want := []string{portalIDColumn, "hs_object_id", "property_name", "timestamp"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
 }
 
 func TestParseTableAssocOverride(t *testing.T) {
