@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
@@ -100,10 +102,94 @@ func TestBuildPlanRefusesEvidenceWithoutPrimaryKey(t *testing.T) {
 		{PropertyName: "ucet", Type: "string"},
 		{PropertyName: "castka", Type: "numeric"},
 	}}
-	_, err := buildPlan("ucetni-denik", doc, true)
+	_, err := buildPlan("pohyb-na-uctech", doc, true)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "derived view")
+	assert.Contains(t, err.Error(), "deduplicate")
 	assert.Contains(t, err.Error(), "merge")
+}
+
+// The accounting journal: no `id` property at all, but a per-evidence surrogate key labelled
+// "ID". Shape copied from a live properties.json for ucetni-denik,
+// including inId="false" on the surrogate — the flag is NOT the discriminator.
+func ucetniDenikDoc() *propertiesDoc {
+	return &propertiesDoc{EvidenceName: "Účetní deník", Property: []property{
+		{PropertyName: "idUcetniDenik", Type: "integer", Name: "ID", Title: "ID", InID: "false"},
+		{PropertyName: "lastUpdate", Type: "datetime", Name: "Poslední změna", Title: "Poslední změna"},
+		{PropertyName: "idDokl", Type: "integer", Name: "ID dokladu", Title: "ID dokladu"},
+		{PropertyName: "datUcto", Type: "date", Name: "Datum zaúčtování", Title: "Datum zaúčtování"},
+		{PropertyName: "sumTuz", Type: "numeric", Digits: "15", Decimal: "2", Name: "Částka [Kč]"},
+		{PropertyName: "mdUcet", Type: "relation", Name: "Účet MD", Title: "Účet MD"},
+	}}
+}
+
+func TestBuildPlanUsesSurrogateKeyForDerivedView(t *testing.T) {
+	t.Parallel()
+	plan, err := buildPlan("ucetni-denik", ucetniDenikDoc(), true)
+	require.NoError(t, err)
+	assert.Equal(t, "idUcetniDenik", plan.primaryKey)
+	assert.True(t, plan.derivedView)
+	// lastUpdate IS declared — the plan must still record that, because it is the combination
+	// (declared but unpopulated) that makes windowing unsafe here.
+	assert.True(t, plan.hasLastUpdate)
+
+	var pks []string
+	for _, c := range plan.columns {
+		if c.IsPrimaryKey {
+			pks = append(pks, c.Name)
+			assert.False(t, c.Nullable, "primary key column must not be nullable")
+			assert.Equal(t, schema.TypeInt64, c.DataType)
+		}
+	}
+	assert.Equal(t, []string{"idUcetniDenik"}, pks, "exactly one PK, and not idDokl")
+}
+
+// 🔴 The regression that matters: a derived view must never be windowed, even when the caller
+// passes --interval-start. Clearing TableIncrementalKey alone does not achieve that.
+func TestBuildFilterNeverWindowsADerivedView(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+
+	derived, err := buildPlan("ucetni-denik", ucetniDenikDoc(), true)
+	require.NoError(t, err)
+	assert.Empty(t, buildFilter(derived, source.ReadOptions{IntervalStart: &start}),
+		"a derived view must be read in full: 213 of 31,733 rows have no lastUpdate")
+
+	ordinary, err := buildPlan("faktura-vydana", &propertiesDoc{Property: []property{
+		{PropertyName: "id", Type: "integer", InID: "true"},
+		{PropertyName: "lastUpdate", Type: "datetime"},
+	}}, true)
+	require.NoError(t, err)
+	assert.False(t, ordinary.derivedView)
+	assert.Contains(t, buildFilter(ordinary, source.ReadOptions{IntervalStart: &start}),
+		lastUpdateField, "an ordinary register must still window")
+}
+
+func TestResolvePrimaryKeyPrefersIDAndRejectsAmbiguity(t *testing.T) {
+	t.Parallel()
+
+	// A plain `id` always wins, even if another property is labelled "ID".
+	name, derived, err := resolvePrimaryKey(&propertiesDoc{Property: []property{
+		{PropertyName: "idFaktura", Type: "integer", Name: "ID"},
+		{PropertyName: "id", Type: "integer", InID: "true"},
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, "id", name)
+	assert.False(t, derived)
+
+	// Two "ID"-labelled integers is ambiguous — refuse rather than guess.
+	_, _, err = resolvePrimaryKey(&propertiesDoc{Property: []property{
+		{PropertyName: "idA", Type: "integer", Name: "ID"},
+		{PropertyName: "idB", Type: "integer", Title: "ID"},
+	}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unambiguously")
+
+	// A string labelled "ID" is not a key.
+	name, _, err = resolvePrimaryKey(&propertiesDoc{Property: []property{
+		{PropertyName: "kod", Type: "string", Name: "ID"},
+	}})
+	require.NoError(t, err)
+	assert.Empty(t, name)
 }
 
 func TestBuildPlanExpandsRelations(t *testing.T) {
@@ -387,4 +473,127 @@ func TestGetTableRejectsUnknownEvidence(t *testing.T) {
 	_, err := s.GetTable(context.Background(), source.TableRequest{Name: "no-such-evidence"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not exist")
+}
+
+// FULL-SCALE end-to-end for the accounting journal, at the real cardinality measured on
+// On a live company: 31,733 rows, of which 213 carry NO lastUpdate. The server here mimics
+// Flexi's derived-view shape — `id: -1` on every row, the surrogate key in `idUcetniDenik`.
+//
+// This is the regression that the whole change exists for: with a lastUpdate window the read
+// returns 31,520 and reports success, losing 213 rows on every run for ever. The assertion is
+// that ALL 31,733 arrive, and that no `filter` was ever sent despite an --interval-start.
+func TestReadsEveryJournalRowDespiteMissingLastUpdate(t *testing.T) {
+	t.Parallel()
+
+	const total = 31733
+	const withoutLastUpdate = 213
+	var sawFilter string
+	var gotOrders []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/properties.json") {
+			_, _ = w.Write([]byte(`{"properties":{"@version":"1.0","evidenceName":"Účetní deník","property":[
+				{"propertyName":"idUcetniDenik","type":"integer","name":"ID","title":"ID","inId":"false"},
+				{"propertyName":"lastUpdate","type":"datetime","name":"Poslední změna"},
+				{"propertyName":"idDokl","type":"integer","name":"ID dokladu","title":"ID dokladu"},
+				{"propertyName":"datUcto","type":"date","name":"Datum zaúčtování"},
+				{"propertyName":"sumTuz","type":"numeric","digits":"15","decimal":"2","name":"Částka [Kč]"}]}}`))
+			return
+		}
+
+		q := r.URL.Query()
+		mu.Lock()
+		gotOrders = append(gotOrders, q.Get("order"))
+		if f := q.Get("filter"); f != "" {
+			sawFilter = f
+		}
+		mu.Unlock()
+
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		start, _ := strconv.Atoi(q.Get("start"))
+
+		// 🔴 The server honours `filter` the way Flexi does: rows without lastUpdate simply do
+		// not match, so a windowed read silently sees 213 fewer. If the connector ever sends a
+		// filter again, the row assertion below fails rather than passing quietly.
+		ids := make([]int, 0, limit)
+		for i := 0; i < total; i++ {
+			if q.Get("filter") != "" && i < withoutLastUpdate {
+				continue
+			}
+			ids = append(ids, i)
+		}
+		matched := len(ids)
+		if start > len(ids) {
+			ids = nil
+		} else {
+			ids = ids[start:]
+		}
+		if len(ids) > limit {
+			ids = ids[:limit]
+		}
+
+		rows := make([]string, 0, len(ids))
+		for _, i := range ids {
+			lu := `"2026-06-03T11:19:23.064+02:00"`
+			if i < withoutLastUpdate {
+				lu = `""`
+			}
+			rows = append(rows, fmt.Sprintf(
+				`{"id":-1,"idUcetniDenik":%d,"lastUpdate":%s,"idDokl":7709,`+
+					`"datUcto":"2024-12-31+01:00","sumTuz":%d.50}`,
+				2147483979+i, lu, i))
+		}
+		_, _ = w.Write([]byte(fmt.Sprintf(
+			`{"winstrom":{"@version":"1.0","@rowCount":"%d","ucetni-denik":[%s]}}`,
+			matched, strings.Join(rows, ","))))
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	s := NewAbraSource()
+	require.NoError(t, s.Connect(context.Background(), fmt.Sprintf(
+		"abra://%s?scheme=http&username=API&password=secret&company=demo_s_r_o_&page_size=1000", host)))
+	defer func() { _ = s.Close(context.Background()) }()
+
+	tbl, err := s.GetTable(context.Background(), source.TableRequest{Name: "ucetni-denik"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"idUcetniDenik"}, tbl.PrimaryKeys(), "merge key must be the surrogate")
+	assert.Empty(t, tbl.IncrementalKey(), "a derived view must not be windowed")
+
+	// An --interval-start IS supplied, exactly as the nightly CronJob supplies it.
+	since := time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)
+	ch, err := tbl.Read(context.Background(), source.ReadOptions{IntervalStart: &since})
+	require.NoError(t, err)
+
+	seen := map[int64]int{}
+	rows := 0
+	for res := range ch {
+		require.NoError(t, res.Err)
+		idx := res.Batch.Schema().FieldIndices("idUcetniDenik")
+		require.Len(t, idx, 1)
+		col := res.Batch.Column(idx[0])
+		assert.Zero(t, col.NullN(), "the merge key must never be null")
+		for i := 0; i < col.Len(); i++ {
+			seen[col.(*array.Int64).Value(i)]++
+		}
+		rows += int(res.Batch.NumRows())
+	}
+
+	assert.Equal(t, total, rows, "every journal row must arrive — 31,520 means the window came back")
+	assert.Len(t, seen, total, "keys must be unique, or merge would collapse rows")
+	dupes := 0
+	for _, n := range seen {
+		if n > 1 {
+			dupes++
+		}
+	}
+	assert.Zero(t, dupes, "no row may be emitted twice across page boundaries")
+
+	assert.Empty(t, sawFilter, "no lastUpdate filter may reach Flexi for a derived view")
+	require.NotEmpty(t, gotOrders)
+	for _, o := range gotOrders {
+		assert.Equal(t, "idUcetniDenik@A", o, "paging must order by the surrogate key, not `id`")
+	}
 }

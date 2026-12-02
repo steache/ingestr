@@ -142,7 +142,49 @@ type tablePlan struct {
 	typeOf         map[string]schema.DataType
 	hasLastUpdate  bool
 	primaryKey     string
+	derivedView    bool
 	expensiveCount int
+}
+
+// resolvePrimaryKey picks the property to deduplicate on.
+//
+// Ordinary registers declare a plain `id`. DERIVED VIEWS DO NOT — the accounting journal
+// `ucetni-denik` is the reference case: its rows carry `id: -1`, and `id` is absent from
+// properties.json entirely. They are not keyless though; Flexi names the surrogate key after
+// the evidence (`idUcetniDenik`) and labels it `name: "ID"` / `title: "ID"`. That label is what
+// we match on, NOT the property name, because the name is per-evidence and cannot be predicted
+// (and `inId` is "false" on it, so that flag is no help either).
+//
+// ⚠️ Matched on the LABEL, and required to be UNIQUE. `idDokl` is titled "ID dokladu", so it
+// does not collide — but an evidence with two "ID"-labelled integers is ambiguous and is
+// rejected rather than guessed at.
+func resolvePrimaryKey(doc *propertiesDoc) (name string, derived bool, err error) {
+	var surrogates []string
+	for _, prop := range doc.Property {
+		if prop.PropertyName == "" {
+			continue
+		}
+		if prop.PropertyName == "id" {
+			return "id", false, nil
+		}
+		if !strings.EqualFold(strings.TrimSpace(prop.Type), "integer") {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(prop.Name), "ID") ||
+			strings.EqualFold(strings.TrimSpace(prop.Title), "ID") {
+			surrogates = append(surrogates, prop.PropertyName)
+		}
+	}
+	switch len(surrogates) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return surrogates[0], true, nil
+	default:
+		return "", false, fmt.Errorf(
+			"abra: %d properties are labelled \"ID\" (%s) — cannot pick a primary key unambiguously",
+			len(surrogates), strings.Join(surrogates, ", "))
+	}
 }
 
 func buildPlan(evidence string, doc *propertiesDoc, includeExpensive bool) (*tablePlan, error) {
@@ -151,6 +193,12 @@ func buildPlan(evidence string, doc *propertiesDoc, includeExpensive bool) (*tab
 		sourceToColumn: map[string]string{},
 		typeOf:         map[string]schema.DataType{},
 	}
+
+	pkName, derived, err := resolvePrimaryKey(doc)
+	if err != nil {
+		return nil, err
+	}
+	p.derivedView = derived
 
 	sourceByColumn := map[string]string{}
 	addColumn := func(sourceKey string, dt schema.DataType, precision, scale int, isPK bool) error {
@@ -187,9 +235,9 @@ func buildPlan(evidence string, doc *propertiesDoc, includeExpensive bool) (*tab
 			}
 		}
 		dt, precision, scale := dataTypeFor(prop)
-		isPK := name == "id"
+		isPK := pkName != "" && name == pkName
 		if isPK {
-			p.primaryKey = "id"
+			p.primaryKey = pkName
 			dt = schema.TypeInt64
 			precision = 0
 			scale = 0
@@ -215,10 +263,12 @@ func buildPlan(evidence string, doc *propertiesDoc, includeExpensive bool) (*tab
 
 	if p.primaryKey == "" {
 		return nil, fmt.Errorf(
-			"abra: evidence %q has no `id` property and cannot be ingested — it is a derived view, "+
-				"not a table (the accounting journal `ucetni-denik` behaves this way). Ingesting it "+
-				"under --incremental-strategy merge would append every row on every run with nothing "+
-				"to deduplicate on", evidence)
+			"abra: evidence %q declares neither an `id` property nor a single integer property "+
+				"labelled \"ID\", so there is nothing to deduplicate on — ingesting it under "+
+				"--incremental-strategy merge would append every row on every run. Derived views "+
+				"that DO expose a surrogate key (e.g. the accounting journal `ucetni-denik` and its "+
+				"`idUcetniDenik`) are supported and read in full; this evidence is not one of them",
+			evidence)
 	}
 
 	if err := addColumn(externalIDsField, schema.TypeString, 0, 0, false); err != nil {
