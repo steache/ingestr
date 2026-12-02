@@ -226,6 +226,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
               { text: "Azure Data Lake Storage Gen2", link: "/supported-sources/adls.md" },
               { text: "BallDontLie FIFA", link: "/supported-sources/balldontlie.md" },
               { text: "BambooHR", link: "/supported-sources/bamboohr.md" },
+              { text: "Braintree", link: "/supported-sources/braintree.md" },
               { text: "Braze", link: "/supported-sources/braze.md" },
               { text: "Brevo", link: "/supported-sources/brevo.md" },
               { text: "Breezy HR", link: "/supported-sources/breezyhr.md" },
