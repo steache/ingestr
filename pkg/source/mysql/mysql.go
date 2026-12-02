@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -101,8 +102,17 @@ func (s *MySQLSource) Connect(ctx context.Context, uri string) error {
 	if s.vitessBackend {
 		// Vitess enforces a per-query row-count cap in its default OLTP workload;
 		// OLAP lifts it so full-table reads are not silently truncated.
-		config.Debug("[SOURCE] Vitess source: enabling OLAP workload")
-		s.sessionInit = []string{"SET workload = 'OLAP'"}
+		//
+		// INGESTR_VITESS_NO_OLAP=1 keeps the default OLTP workload. Some vtgate
+		// deployments return wrong results in OLAP (see readQueryDirect), and the OLTP
+		// row cap fails loudly ("Row count exceeded <n>") rather than truncating, so
+		// OLTP plus a raised queryserver-config-max-result-size is a safe alternative.
+		if os.Getenv("INGESTR_VITESS_NO_OLAP") != "" {
+			config.Debug("[SOURCE] Vitess source: OLAP workload disabled by INGESTR_VITESS_NO_OLAP (OLTP row cap applies)")
+		} else {
+			config.Debug("[SOURCE] Vitess source: enabling OLAP workload")
+			s.sessionInit = []string{"SET workload = 'OLAP'"}
+		}
 	} else if isVitess, _ := isVitessServer(ctx, db); isVitess {
 		_ = db.Close()
 		return fmt.Errorf("server for database %q identifies as Vitess/PlanetScale; use the vitess:// or ps_mysql:// scheme instead", database)
@@ -497,6 +507,17 @@ func (s *MySQLSource) readQuery(ctx context.Context, table string, columns []sch
 var errDirectDriverRowsUnsupported = errors.New("direct driver rows unsupported")
 
 func (s *MySQLSource) readQueryDirect(ctx context.Context, query string, columns []schema.Column, arrowSchema *arrow.Schema, batchSize int, maxBatchBytes int64, startTotal time.Time, results chan<- source.RecordBatchResult) (bool, error) {
+	// Vitess: never take the direct driver path. In the OLAP workload vtgate streams
+	// results, and this prepared-statement path then returns zero rows for any
+	// projection wider than 6 columns (deterministic, independent of LIMIT, ORDER BY,
+	// column types or nullability; observed on vtgate with MySQL 8.0.40). The run then
+	// logs "has no inferred columns; skipping ingestion" and exits successfully having
+	// written nothing. The database/sql path below reads the same projections correctly.
+	if s.vitessBackend {
+		config.Debug("[SOURCE] Vitess source: skipping direct driver path")
+		return false, nil
+	}
+
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return true, fmt.Errorf("failed to acquire connection: %w", err)
